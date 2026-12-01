@@ -1,0 +1,6 @@
+__pycache__/
+*.sqlite3*
+*.db*
+.env*
+*-tokens.json
+*-setup.txt
