@@ -4,6 +4,7 @@ import socket
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 
@@ -215,6 +216,58 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaises(ValueError): secret_file(file)
         file.chmod(0o600)
         self.assertEqual(secret_file(file), "not-a-real-secret")
+
+    def test_slow_body_drip_times_out_within_deadline_and_frees_worker(self):
+        token = "t" * 40
+        server = Service(("127.0.0.1", 0), self.intake, {"phone": token}, body_read_timeout=0.35)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            started = time.monotonic()
+            with socket.create_connection(server.server_address, timeout=3) as conn:
+                header = (
+                    f"PUT /v1/feedback/{uuid.uuid4()} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: 100\r\n\r\n{{"
+                ).encode()
+                conn.sendall(header)
+                for _ in range(10):
+                    time.sleep(0.08)
+                    try:
+                        conn.sendall(b" ")
+                    except OSError:
+                        break
+                response = b""
+                while True:
+                    try:
+                        chunk = conn.recv(4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    response += chunk
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 2.0)
+            self.assertIn(b"408 Request Timeout", response)
+            check = http.client.HTTPConnection(*server.server_address, timeout=3)
+            check.request("GET", "/healthz")
+            self.assertEqual(check.getresponse().status, 200)
+            check.close()
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+    def test_rate_limit_prunes_expired_minute_buckets(self):
+        server = Service(("127.0.0.1", 0), self.intake, {"phone": "t" * 40})
+        try:
+            self.assertTrue(server.permitted("old-a", now=60))
+            self.assertTrue(server.permitted("old-b", now=60))
+            self.assertEqual(set(server.rates), {"old-a", "old-b"})
+            self.assertTrue(server.permitted("new-c", now=120))
+            self.assertEqual(set(server.rates), {"new-c"})
+        finally:
+            server.server_close()
 
 
 if __name__ == "__main__":

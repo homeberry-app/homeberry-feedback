@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import stat
 import threading
@@ -16,6 +17,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 16_384
+BODY_READ_TIMEOUT = 10.0
+
+
+class BodyReadTimeoutError(Exception):
+    pass
 
 
 def validate_tokens(tokens, *, allow_empty=False):
@@ -53,8 +59,11 @@ def validate(value, report_id):
 
 
 class Intake:
-    def __init__(self, path):
+    DEFAULT_DAILY_ENROLLED_REPORTS = 500
+
+    def __init__(self, path, *, daily_enrolled_reports=DEFAULT_DAILY_ENROLLED_REPORTS):
         self.path = str(path)
+        self.daily_enrolled_reports = daily_enrolled_reports
         with self.db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS reports (
@@ -89,7 +98,7 @@ class Intake:
             if principal.startswith("attest:"):
                 from enrollment import Enrollment
                 Enrollment.budget(db, "reports:" + principal, time.time(), 10, 86400)
-                Enrollment.budget(db, "all-enrolled-reports", time.time(), 100, 86400)
+                Enrollment.budget(db, "all-enrolled-reports", time.time(), self.daily_enrolled_reports, 86400)
             db.execute("INSERT INTO reports(id,principal,digest,issue_id,payload) VALUES(?,?,?,?,?)",
                        (identity, principal, digest, str(uuid.uuid4()), data))
             row = db.execute("SELECT * FROM reports WHERE id=?", (identity,)).fetchone()
@@ -187,11 +196,12 @@ class Linear:
 class Service(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
-    def __init__(self, address, intake, tokens, enrollment=None):
+    def __init__(self, address, intake, tokens, enrollment=None, *, body_read_timeout=BODY_READ_TIMEOUT):
         validate_tokens(tokens, allow_empty=enrollment is not None)
         super().__init__(address, Handler)
         self.intake = intake
         self.enrollment = enrollment
+        self.body_read_timeout = body_read_timeout
         self.tokens = {hashlib.sha256(token.encode()).hexdigest(): principal for principal, token in tokens.items()}
         self.rates = {}
         self.rate_lock = threading.Lock()
@@ -225,9 +235,12 @@ class Service(ThreadingHTTPServer):
         digest = hashlib.sha256(header[7:].encode()).hexdigest()
         return self.tokens.get(digest) or (self.enrollment.authorize(digest) if self.enrollment else None)
 
-    def permitted(self, principal):
+    def permitted(self, principal, now=None):
         with self.rate_lock:
-            minute = int(time.time() / 60)
+            minute = int((time.time() if now is None else now) / 60)
+            expired = [key for key, (bucket_minute, _) in self.rates.items() if bucket_minute < minute]
+            for key in expired:
+                del self.rates[key]
             old, count = self.rates.get(principal, (minute, 0))
             count = count + 1 if old == minute else 1
             self.rates[principal] = (minute, count)
@@ -262,6 +275,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def read_body(self, length):
+        deadline = time.monotonic() + self.server.body_read_timeout
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise BodyReadTimeoutError()
+            self.connection.settimeout(max(0.05, left))
+            try:
+                read_fn = getattr(self.rfile, "read1", self.rfile.read)
+                chunk = read_fn(min(4096, remaining))
+            except (TimeoutError, socket.timeout) as exc:
+                raise BodyReadTimeoutError() from exc
+            if not chunk:
+                raise ValueError()
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def do_POST(self):
         enrollment = self.server.enrollment
         if not enrollment or self.path not in {"/v1/enrollment/challenge", "/v1/enrollment/register"}:
@@ -274,9 +307,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 32768:
                 self.reply(413, {"error": "Invalid size"}); return
-            data = self.rfile.read(length)
-            if len(data) != length:
-                raise ValueError()
+            data = self.read_body(length)
             value = json.loads(data)
             if self.path.endswith("/challenge"):
                 if value != {}:
@@ -285,6 +316,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 result = enrollment.enroll(value)
             self.reply(200, result)
+        except BodyReadTimeoutError:
+            self.reply(408, {"error": "Request timeout"})
         except TimeoutError:
             self.reply(410, {"error": "Challenge expired"})
         except OverflowError:
@@ -307,11 +340,11 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_BODY:
                 self.reply(413, {"error": "Invalid report size"}); return
-            data = self.rfile.read(length)
-            if len(data) != length:
-                raise ValueError()
+            data = self.read_body(length)
             receipt = self.server.intake.accept(self.path[len(prefix):], principal, json.loads(data))
             self.reply(200 if receipt["status"] == "sent" else 202, receipt)
+        except BodyReadTimeoutError:
+            self.reply(408, {"error": "Request timeout"})
         except (ValueError, KeyError, TypeError):
             self.reply(400, {"error": "Invalid report or reused ID"})
         except OverflowError:
@@ -372,6 +405,16 @@ def attestation_settings(environment):
     return app_id, mode
 
 
+def positive_int_env(environment, key, default):
+    raw = environment.get(key)
+    if raw is None or raw == "":
+        return default
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"{key} must be a positive integer")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True, type=Path)
@@ -405,12 +448,21 @@ def main():
         linear.preflight()
         print("Feedback credentials and Linear destination verified. No listener started.")
         return
-    intake = Intake(args.data / "feedback.sqlite3")
+    intake = Intake(
+        args.data / "feedback.sqlite3",
+        daily_enrolled_reports=positive_int_env(os.environ, "FEEDBACK_DAILY_ENROLLED_REPORTS", Intake.DEFAULT_DAILY_ENROLLED_REPORTS),
+    )
     enrollment = None
     if attest:
         from enrollment import AppleVerifier, Enrollment
-        enrollment = Enrollment(intake, AppleVerifier(*attest),
-                                adopt_legacy_development=args.adopt_legacy_development_enrollment)
+        enrollment = Enrollment(
+            intake,
+            AppleVerifier(*attest),
+            adopt_legacy_development=args.adopt_legacy_development_enrollment,
+            max_devices=positive_int_env(os.environ, "FEEDBACK_MAX_DEVICES", Enrollment.DEFAULT_MAX_DEVICES),
+            daily_enrollments=positive_int_env(os.environ, "FEEDBACK_DAILY_ENROLLMENTS", Enrollment.DEFAULT_DAILY_ENROLLMENTS),
+            hourly_challenges=positive_int_env(os.environ, "FEEDBACK_HOURLY_CHALLENGES", Enrollment.DEFAULT_HOURLY_CHALLENGES),
+        )
     server = Service((args.host, args.port), intake, tokens, enrollment)
     stop = threading.Event()
     worker = threading.Thread(target=DeliveryWorker(intake, linear).run, args=(stop,), daemon=True)

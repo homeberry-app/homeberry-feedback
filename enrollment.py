@@ -93,8 +93,17 @@ class AppleVerifier:
 
 
 class Enrollment:
-    def __init__(self, intake, verifier, *, adopt_legacy_development=False):
+    DEFAULT_MAX_DEVICES = 2500
+    DEFAULT_DAILY_ENROLLMENTS = 200
+    DEFAULT_HOURLY_CHALLENGES = 500
+
+    def __init__(self, intake, verifier, *, adopt_legacy_development=False,
+                 max_devices=DEFAULT_MAX_DEVICES, daily_enrollments=DEFAULT_DAILY_ENROLLMENTS,
+                 hourly_challenges=DEFAULT_HOURLY_CHALLENGES):
         self.intake, self.verifier = intake, verifier
+        self.max_devices = max_devices
+        self.daily_enrollments = daily_enrollments
+        self.hourly_challenges = hourly_challenges
         if adopt_legacy_development and (not isinstance(verifier, AppleVerifier) or verifier.environment != "development"):
             raise ValueError("Legacy adoption is development-only")
         with intake.db() as db:
@@ -141,7 +150,7 @@ class Enrollment:
         identity, nonce = secrets.token_hex(16), base64.b64encode(secrets.token_bytes(32)).decode()
         with self.intake.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            self.budget(db, "challenges", now, 100)
+            self.budget(db, "challenges", now, self.hourly_challenges)
             db.execute("DELETE FROM feedback_challenges WHERE created<?", (now - 600,))
             db.execute("INSERT INTO feedback_challenges VALUES(?,?,?)", (identity, nonce, now))
         return {"id": identity, "nonce": nonce}
@@ -181,9 +190,9 @@ class Enrollment:
             row = db.execute("SELECT created FROM feedback_challenges WHERE id=?", (challenge_id,)).fetchone()
             if not row or now - row[0] > 600:
                 raise TimeoutError("Challenge expired")
-            if db.execute("SELECT COUNT(*) FROM feedback_devices").fetchone()[0] >= 250:
+            if db.execute("SELECT COUNT(*) FROM feedback_devices").fetchone()[0] >= self.max_devices:
                 raise OverflowError("Enrollment capacity reached")
-            self.budget(db, "enrollments", now, 20, 86400)
+            self.budget(db, "enrollments", now, self.daily_enrollments, 86400)
             db.execute("INSERT INTO feedback_devices VALUES(?,?,?,?,0)", (value["keyID"], token_hash, digest, now))
             db.execute("DELETE FROM feedback_challenges WHERE id=?", (challenge_id,))
         return {"status": "enrolled"}

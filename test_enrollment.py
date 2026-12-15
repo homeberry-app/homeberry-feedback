@@ -93,14 +93,15 @@ class EnrollmentTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM feedback_devices').fetchone()[0], 1)
 
     def test_persistent_challenge_limit_and_report_limit(self):
+        limited = Enrollment(self.intake, lambda *_: None, hourly_challenges=100)
         request = self.request()
-        self.enrollment.enroll(request, now=101)
+        limited.enroll(request, now=101)
         for _ in range(99):
-            self.enrollment.challenge(now=101)
+            limited.challenge(now=101)
         with self.assertRaises(OverflowError):
-            Enrollment(self.intake, None).challenge(now=102)
-        self.enrollment.challenge(now=3601)
-        principal = self.enrollment.authorize(hashlib.sha256(request['token'].encode()).hexdigest())
+            Enrollment(self.intake, None, hourly_challenges=100).challenge(now=102)
+        limited.challenge(now=3601)
+        principal = limited.authorize(hashlib.sha256(request['token'].encode()).hexdigest())
         values = [report() for _ in range(11)]
         for value in values[:10]:
             self.intake.accept(value['id'], principal, value)
