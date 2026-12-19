@@ -1,6 +1,10 @@
+import hashlib
 import http.client
 import json
+import os
 import socket
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -8,7 +12,7 @@ import time
 import unittest
 import uuid
 
-from service import DeliveryWorker, Intake, Linear, Service, secret_file, validate_tokens
+from service import DeliveryWorker, Intake, Linear, Service, client_ip, secret_file, validate_tokens
 
 
 def report():
@@ -268,6 +272,137 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(set(server.rates), {"new-c"})
         finally:
             server.server_close()
+
+    def test_attest_receipt_omits_issue_url_while_legacy_retains_it(self):
+        legacy_token = "l" * 40
+        attest_token = "a" * 40
+        attest_digest = hashlib.sha256(attest_token.encode()).hexdigest()
+
+        class FakeEnrollment:
+            def __init__(self, intake):
+                with intake.db() as db:
+                    db.execute("CREATE TABLE IF NOT EXISTS feedback_limits (bucket TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL)")
+            def authorize(self, digest):
+                return "attest:device-key" if digest == attest_digest else None
+
+        server = Service(("127.0.0.1", 0), self.intake, {"phone": legacy_token}, FakeEnrollment(self.intake))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def put(token, value):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+                conn.request("PUT", "/v1/feedback/" + value["id"], json.dumps(value),
+                             {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                resp = conn.getresponse(); status = resp.status; body = json.loads(resp.read()); conn.close()
+                return status, body
+
+            attest_report = report()
+            legacy_report = report()
+            status, body = put(attest_token, attest_report)
+            self.assertEqual(status, 202)
+            self.assertEqual(body, {"id": attest_report["id"], "status": "queued"})
+            status, body = put(legacy_token, legacy_report)
+            self.assertEqual(status, 202)
+            self.assertIn("issueURL", body)
+            self.assertIsNone(body["issueURL"])
+
+            linear = FakeLinear()
+            linear.lose_reply = False
+            self.assertTrue(self.intake.deliver_one(linear, now=100))
+            self.assertTrue(self.intake.deliver_one(linear, now=100))
+
+            status, body = put(attest_token, attest_report)
+            self.assertEqual(status, 200)
+            self.assertEqual(body, {"id": attest_report["id"], "status": "sent"})
+            self.assertNotIn("issueURL", body)
+            self.assertNotIn("issue_url", body)
+
+            status, body = put(legacy_token, legacy_report)
+            self.assertEqual(status, 200)
+            self.assertEqual(body["status"], "sent")
+            self.assertTrue(body["issueURL"].startswith("https://linear.app/"))
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+    def test_enrollment_rate_limits_per_ip_global_and_prunes_expired(self):
+        self.assertEqual(client_ip("203.0.113.10, 198.51.100.1", "127.0.0.1"), "203.0.113.10")
+        self.assertEqual(client_ip("2001:0db8::0001", "127.0.0.1"), "2001:db8::1")
+        self.assertEqual(client_ip("not-an-ip", "127.0.0.1"), "127.0.0.1")
+        self.assertEqual(client_ip(None, "127.0.0.1"), "127.0.0.1")
+
+        class StubEnrollment:
+            def challenge(self):
+                return {"id": "c" * 32, "nonce": "n" * 44}
+
+        defaults = Service(("127.0.0.1", 0), self.intake, {}, StubEnrollment())
+        try:
+            self.assertEqual(defaults.enrollment_ip_limit, 20)
+            self.assertEqual(defaults.enrollment_global_limit, 180)
+        finally:
+            defaults.server_close()
+
+        server = Service(("127.0.0.1", 0), self.intake, {}, StubEnrollment(),
+                         enrollment_ip_limit=2, enrollment_global_limit=4)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post_challenge(forwarded=None):
+                headers = {"Content-Type": "application/json"}
+                if forwarded is not None:
+                    headers["X-Forwarded-For"] = forwarded
+                conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+                conn.request("POST", "/v1/enrollment/challenge", "{}", headers)
+                resp = conn.getresponse(); status = resp.status; resp.read(); conn.close()
+                return status
+
+            # Per-IP cap of 2; extra rejected requests from IP 1 must not consume global cap.
+            self.assertEqual(post_challenge("203.0.113.1, 198.51.100.1"), 200)
+            self.assertEqual(post_challenge("203.0.113.1"), 200)
+            self.assertEqual(post_challenge("203.0.113.1"), 429)
+            self.assertEqual(post_challenge("203.0.113.2"), 200)
+            self.assertEqual(post_challenge("not-an-ip"), 200)
+            # Global cap of 4 reached; spoofed IPs fail without growing bucket map.
+            tracked = len(server.enrollment_rates)
+            self.assertEqual(post_challenge("203.0.113.99"), 429)
+            self.assertEqual(len(server.enrollment_rates), tracked)
+            # Expired minute buckets are pruned on the next check.
+            future = time.time() + 120
+            self.assertTrue(server.enrollment_permitted("203.0.113.50", now=future))
+            self.assertEqual(set(server.enrollment_rates), {"global", "ip:203.0.113.50"})
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+    def test_entrypoint_syntax_preserves_token_file_and_dockerfile_healthcheck(self):
+        root = Path(__file__).resolve().parent
+        entrypoint = root / "entrypoint.sh"
+        subprocess.run(["sh", "-n", str(entrypoint)], check=True)
+        dockerfile = (root / "Dockerfile").read_text()
+        self.assertIn("FROM python:3.12-slim@sha256:", dockerfile)
+        self.assertIn('VOLUME ["/data"]', dockerfile)
+        self.assertIn("USER feedback", dockerfile)
+        self.assertIn("HEALTHCHECK", dockerfile)
+        cmd_line = next(line.strip() for line in dockerfile.splitlines() if line.strip().startswith("CMD ["))
+        cmd = json.loads(cmd_line[len("CMD "):])
+        self.assertEqual(cmd[:2], ["python3", "-c"])
+        compile(cmd[2], "<healthcheck>", "exec")
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            shim_dir = Path(self.folder.name) / "bin"
+            shim_dir.mkdir()
+            shim = shim_dir / "python3"
+            shim.write_text(f"#!{sys.executable}\nimport os; print(os.environ.get('FEEDBACK_TOKEN_FILE', ''))\n")
+            shim.chmod(0o755)
+            existing = Path(self.folder.name) / "mounted-tokens.json"
+            existing.write_text('{"admin":"' + 'z' * 40 + '"}')
+            existing.chmod(0o600)
+            env = {
+                "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}",
+                "FEEDBACK_DATA_DIR": str(Path(self.folder.name) / "data"),
+                "FEEDBACK_RUNTIME_DIR": str(Path(self.folder.name) / "run"),
+                "FEEDBACK_TOKEN_FILE": str(existing),
+            }
+            out = subprocess.check_output(["sh", str(entrypoint)], env=env, text=True).strip()
+            self.assertEqual(out, str(existing))
+            self.assertIn("admin", existing.read_text())
 
 
 if __name__ == "__main__":

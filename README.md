@@ -1,10 +1,10 @@
 # Private feedback intake
 
-This is a small, independently runnable **private** companion for the native feedback outbox. It is not the public relay, a household Hub API, or a storage backend for workspace content. The intake runs on Python 3.11+ on macOS/Linux; automatic enrollment additionally uses the pinned cryptography and CBOR packages in requirements.txt. No credentials or live deployment are included.
+This is a small, independently runnable **private** companion for the native feedback outbox. It is not the public relay, a household Hub API, or a storage backend for workspace content. The intake runs on Python 3.11+ on macOS/Linux; automatic enrollment additionally uses the pinned cryptography and CBOR packages in requirements.txt. No credentials are included in this repository.
 
 ## What works
 
-The iOS Settings → Feedback & Ideas flow saves text reports with stable UUIDs, optional explicitly enabled app details, local receipt history, and a Share a Copy fallback. Protected atomic files survive app termination and are excluded from backups. Foreground delivery retries with backoff; a queued intake receipt remains pending until a Linear issue receipt arrives. No pages, profiles, photos, logs, or household credentials are attached.
+The iOS Settings → Feedback & Ideas flow saves text reports with stable UUIDs, optional explicitly enabled app details, local receipt history, and a Share a Copy fallback. Protected atomic files survive app termination and are excluded from backups. Foreground delivery retries with backoff; a queued intake receipt remains pending until a `sent` receipt arrives (for App Attest enrolled `attest:` clients, private Linear `issueURL` values are omitted from HTTP responses, returning only opaque `id` and `status`; legacy manually provisioned principals retain `issueURL`). No pages, profiles, photos, logs, or household credentials are attached.
 
 The loopback HTTP intake authenticates per-device feedback tokens, bounds input and pending queue size, rate limits each principal, and durably acknowledges an SQLite FULL/WAL commit. A report UUID and payload hash cannot be reused with different content or a different principal. Each accepted report gets a server-generated UUID v4 for its Linear issue, committed before any outbound call. The worker reconciles that ID before creating, including after a lost reply or restart, and always reuses it. It refuses a recovered issue outside the configured team/project. Delivered payloads are removed; minimal hash/identity/issue receipts remain for deduplication. The app retains the user's own local copy until deletion.
 
@@ -42,7 +42,7 @@ LINEAR_STATE_ID=TRIAGE_OR_BACKLOG_UUID LINEAR_LABEL_ID=FEEDBACK_LABEL_UUID \
 python3 apps/feedback/service.py --data /PRIVATE/PATH/feedback-data
 ```
 
-   Defaults to 127.0.0.1:8795. Secret files must be owner-only. The data directory should be on encrypted local storage with restricted ownership. Normal service logs do not include content, credentials, or upstream errors. Configure service supervision separately for production.
+   Defaults to 127.0.0.1:8795 and logs the actual bound host and port on startup. Secret files must be owner-only. The data directory should be on encrypted local storage with restricted ownership. Normal service logs do not include content, credentials, or upstream errors. Configure service supervision separately for production.
 6. Submit one explicit test report from each phone. Confirm its receipt/issue, interrupt connectivity, retry, and verify no duplicate. Then enable the scoped agent workflow described below.
 
 ## Linear agent triage
@@ -65,9 +65,18 @@ Normal startup can accept durable feedback even when Linear is offline. The work
 
 The initial service-only milestone shipped with build 52. The current deployment and enrollment status is documented below.
 
-## Live development status (November 22, 2026)
+## Current endpoints & TestFlight cohort capacity
 
-The private development deployment is now available at `https://feedback.sandybridge.io`, with infrastructure/service units in private prism-infra. Trusted TLS, authenticated delivery, one Linear issue across repeated requests and a service restart, and unauthenticated rejection were verified using synthetic SANDY-97. Twelve service tests also pass on the actual Linux host under its unprivileged user. Concurrent handlers are capped at 32; excess connections are closed for later client retry. Native phone enrollment/acceptance and agent Loop activation remain pending. The service targets Backlog plus Feedback for human review; no automatic agent is running. Activation instructions above remain the reproducible checklist, not a claim those remaining steps are complete.
+- **Configured client endpoints (`apps/ios/project.yml`):** `PRISM_FEEDBACK_ENDPOINT` defaults to `https://feedback-staging.homeberry.app` for `Debug`/`Demo` builds (`PRISM_APP_ATTEST_ENVIRONMENT=development`) and `https://feedback.homeberry.app` for `Release` builds (`PRISM_APP_ATTEST_ENVIRONMENT=production`).
+- **Configurable TestFlight cohort quotas (defaults raised in Build 252):**
+  - `FEEDBACK_HOURLY_CHALLENGES` (default `500`)
+  - `FEEDBACK_DAILY_ENROLLMENTS` (default `200`)
+  - `FEEDBACK_MAX_DEVICES` (default `2500`)
+  - `FEEDBACK_DAILY_ENROLLED_REPORTS` (default `500`; per-device cap remains `10`/day)
+
+## Live development status (November 22, 2026 — historical dev note)
+
+The earlier private development deployment was hosted at `https://feedback.sandybridge.io`, with infrastructure/service units in private infra. Trusted TLS, authenticated delivery, one Linear issue across repeated requests and a service restart, and unauthenticated rejection were verified using a synthetic test issue. Twelve service tests also pass on the actual Linux host under its unprivileged user. Concurrent handlers are capped at 32; excess connections are closed for later client retry. Native phone enrollment/acceptance and agent Loop activation remain pending. The service targets Backlog plus Feedback for human review; no automatic agent is running. Activation instructions above remain the reproducible checklist, not a claim those remaining steps are complete.
 
 ## Automatic enrollment (build 53)
 
@@ -99,10 +108,15 @@ verifier; do not silently accept both environments. The native public endpoint i
 The proxy exposes only POST `/v1/enrollment/challenge` and `/v1/enrollment/register`
 in addition to the existing report PUT. Registration bodies are limited to 32 KiB;
 reports remain limited to 16 KiB. Challenges expire after ten minutes. Durable quotas
-allow at most 100 challenges/hour, 20 enrollments/day and 250 enrolled keys total.
-Enrolled devices may create ten reports/day, with a global 100/day ceiling. Exact report
-and enrollment retries do not spend creation quotas. A process-local 60/minute enrollment
-request limit and 32 concurrent connection limit bound verifier work. Only token hashes
+default to 500 challenges/hour (`FEEDBACK_HOURLY_CHALLENGES`), 200 enrollments/day
+(`FEEDBACK_DAILY_ENROLLMENTS`), and 2,500 enrolled keys total (`FEEDBACK_MAX_DEVICES`).
+Enrolled devices may create 10 reports/day, with a global 500/day ceiling
+(`FEEDBACK_DAILY_ENROLLED_REPORTS`). Exact report
+and enrollment retries do not spend creation quotas. A process-local per-IP 20/minute
+and global 180/minute enrollment request limit (reading the leftmost valid IP from
+`X-Forwarded-For` with peer fallback, checking the global cap before tracking new IPs,
+and pruning expired minute buckets) and a 32 concurrent connection limit bound verifier
+work. Only token hashes
 are stored server-side. Registered-key tombstones prevent replay after revocation.
 
 Operator revocation is local administration, not a public route: instantiate `Enrollment`
@@ -121,14 +135,17 @@ use a test-only CA and never enable bypasses in the deployed verifier.
 
 Automatic Linear triage remains paused at the user's request. No AI credits were bought.
 
-### Isolated production preparation (not deployed)
+### Production endpoint & container deployment (`feedback.homeberry.app`)
 
-Both App Attest settings are required together; there is no implicit environment.
-`production.env.example` is a local preparation template, not a deployment. Choose a
-separate HTTPS hostname, data directory, secret files and production destination.
-Never point production at the development database or change its verifier in place.
-An owner-only legacy token file containing `{}` is permitted only when automatic
-App Attest enrollment is enabled; this does not enable anonymous intake.
+Release builds target `https://feedback.homeberry.app` (`FEEDBACK_ATTEST_ENVIRONMENT=production`), while `Debug`/`Demo` builds target `https://feedback-staging.homeberry.app` (`development`). Both App Attest settings are required together; there is no implicit environment. `production.env.example` is a credential-free configuration template—verify live host status, TLS, secrets, and end-to-end delivery directly in the target deployment environment rather than assuming them from this repository. Never point production at the development/staging database or change its verifier in place. An owner-only legacy token file containing `{}` is permitted only when automatic App Attest enrollment is enabled; this does not enable anonymous intake.
+
+`Dockerfile` runs `python:3.12-slim` (digest-pinned) as the unprivileged `feedback` user, declares `VOLUME ["/data"]`, and defines a Python `HEALTHCHECK` against `http://127.0.0.1:$PORT/healthz` (no `curl` required). `entrypoint.sh` supports:
+
+- `LINEAR_API_TOKEN` — optional secret value written to `$FEEDBACK_RUNTIME_DIR/linear-token` (`0600`) and exported as `LINEAR_TOKEN_FILE` (omit when mounting `LINEAR_TOKEN_FILE` directly).
+- `FEEDBACK_LEGACY_TOKENS_JSON` — optional JSON map written to `$FEEDBACK_RUNTIME_DIR/legacy-tokens.json` (`0600`) and exported as `FEEDBACK_TOKEN_FILE`. If unset and `FEEDBACK_TOKEN_FILE` is already set and readable, the existing file is preserved; otherwise `{}` is written.
+- `PORT` (default `8796`), `FEEDBACK_DATA_DIR` (default `/data`), and `FEEDBACK_RUNTIME_DIR` (default `/run/feedback`).
+- `RAILWAY_RUN_UID=0` — optional Railway migration setting when starting over an existing root-owned `/data` volume. If started as root (`uid 0`) and user `feedback` exists, `entrypoint.sh` runs `chown -R feedback:feedback` and `chmod 0700` on `$FEEDBACK_DATA_DIR` and `$FEEDBACK_RUNTIME_DIR`, writes token files `0600` owned by `feedback:feedback`, and drops privileges via `setpriv` (with `su -s /bin/sh` fallback) before executing `service.py`.
+- Cohort quota overrides: `FEEDBACK_HOURLY_CHALLENGES=500`, `FEEDBACK_DAILY_ENROLLMENTS=200`, `FEEDBACK_MAX_DEVICES=2500`, and `FEEDBACK_DAILY_ENROLLED_REPORTS=500`.
 
 The service pins `feedback_service_identity` to one app ID and environment on first
 startup. A mismatch fails before HTTP or delivery starts. An occupied older database

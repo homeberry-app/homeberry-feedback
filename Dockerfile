@@ -5,11 +5,18 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY service.py enrollment.py apple-app-attest-root.pem entrypoint.sh ./
-RUN chmod 0755 /app/entrypoint.sh \
+RUN groupadd --system feedback \
+    && useradd --system --gid feedback --home-dir /nonexistent --shell /usr/sbin/nologin feedback \
+    && chmod 0755 /app/entrypoint.sh \
     && mkdir -p /data /run/feedback \
+    && chown feedback:feedback /data /run/feedback \
     && chmod 0700 /data /run/feedback
+
+VOLUME ["/data"]
+USER feedback
 
 ENV PORT=8796
 EXPOSE 8796
-
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python3", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8796\")}/healthz', timeout=3)"]
 ENTRYPOINT ["/app/entrypoint.sh"]

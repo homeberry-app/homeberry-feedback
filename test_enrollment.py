@@ -116,6 +116,31 @@ class EnrollmentTests(unittest.TestCase):
         finally:
             server.server_close()
 
+    def test_budget_prunes_expired_rows_without_evicting_other_cadence(self):
+        t0 = 1_700_000_000
+        with self.intake.db() as db:
+            Enrollment.budget(db, "reports:attest:old", t0, 10, 86400)
+            Enrollment.budget(db, "enrollments", t0, 200, 86400)
+            Enrollment.budget(db, "challenges", t0, 500, 3600)
+            # An hourly update 1 hour later must not prune active daily rows (smaller numeric window).
+            Enrollment.budget(db, "challenges", t0 + 3600, 500, 3600)
+            active = {row[0] for row in db.execute("SELECT bucket FROM feedback_limits").fetchall()}
+            self.assertEqual(active, {"reports:attest:old", "enrollments", "challenges"})
+            # Two days later, expired daily and hourly rows are pruned while the new bucket remains.
+            Enrollment.budget(db, "reports:attest:new", t0 + 2 * 86400, 10, 86400)
+            remaining = {row[0] for row in db.execute("SELECT bucket FROM feedback_limits").fetchall()}
+            self.assertEqual(remaining, {"reports:attest:new"})
+
+    def test_commit_race_with_mismatched_hash_is_denied(self):
+        request = self.request()
+        def racing_verify(proof, key, client_hash):
+            with self.intake.db() as db:
+                db.execute("INSERT INTO feedback_devices VALUES(?,?,?,?,0)",
+                           (request["keyID"], "other-token-hash", "0" * 64, 100))
+        racer = Enrollment(self.intake, racing_verify)
+        with self.assertRaises(PermissionError):
+            racer.enroll(request, now=101)
+
 
 class EnvironmentIsolationTests(unittest.TestCase):
     def setUp(self):

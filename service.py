@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -106,7 +107,10 @@ class Intake:
 
     @staticmethod
     def receipt(row):
-        return {"id": row["id"], "status": "sent" if row["issue_url"] else "queued", "issueURL": row["issue_url"]}
+        result = {"id": row["id"], "status": "sent" if row["issue_url"] else "queued"}
+        if not row["principal"].startswith("attest:"):
+            result["issueURL"] = row["issue_url"]
+        return result
 
     def deliver_one(self, linear, now=None):
         now = time.time() if now is None else now
@@ -193,17 +197,35 @@ class Linear:
         return result["issue"]["url"]
 
 
+def client_ip(forwarded, peer):
+    if forwarded:
+        first = forwarded.split(",", 1)[0].strip()
+        try:
+            return ipaddress.ip_address(first).compressed
+        except ValueError:
+            pass
+    return peer
+
+
 class Service(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
-    def __init__(self, address, intake, tokens, enrollment=None, *, body_read_timeout=BODY_READ_TIMEOUT):
+    DEFAULT_ENROLLMENT_IP_LIMIT = 20
+    DEFAULT_ENROLLMENT_GLOBAL_LIMIT = 180
+
+    def __init__(self, address, intake, tokens, enrollment=None, *, body_read_timeout=BODY_READ_TIMEOUT,
+                 enrollment_ip_limit=DEFAULT_ENROLLMENT_IP_LIMIT,
+                 enrollment_global_limit=DEFAULT_ENROLLMENT_GLOBAL_LIMIT):
         validate_tokens(tokens, allow_empty=enrollment is not None)
         super().__init__(address, Handler)
         self.intake = intake
         self.enrollment = enrollment
         self.body_read_timeout = body_read_timeout
+        self.enrollment_ip_limit = enrollment_ip_limit
+        self.enrollment_global_limit = enrollment_global_limit
         self.tokens = {hashlib.sha256(token.encode()).hexdigest(): principal for principal, token in tokens.items()}
         self.rates = {}
+        self.enrollment_rates = {}
         self.rate_lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(32)
 
@@ -245,6 +267,27 @@ class Service(ThreadingHTTPServer):
             count = count + 1 if old == minute else 1
             self.rates[principal] = (minute, count)
             return count <= 60
+
+    def enrollment_permitted(self, ip, now=None):
+        with self.rate_lock:
+            minute = int((time.time() if now is None else now) / 60)
+            expired = [key for key, (bucket_minute, _) in self.enrollment_rates.items() if bucket_minute < minute]
+            for key in expired:
+                del self.enrollment_rates[key]
+            global_old, global_count = self.enrollment_rates.get("global", (minute, 0))
+            if global_old != minute:
+                global_count = 0
+            if global_count >= self.enrollment_global_limit:
+                return False
+            ip_key = "ip:" + ip
+            ip_old, ip_count = self.enrollment_rates.get(ip_key, (minute, 0))
+            if ip_old != minute:
+                ip_count = 0
+            if ip_count >= self.enrollment_ip_limit:
+                return False
+            self.enrollment_rates["global"] = (minute, global_count + 1)
+            self.enrollment_rates[ip_key] = (minute, ip_count + 1)
+            return True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -299,7 +342,8 @@ class Handler(BaseHTTPRequestHandler):
         enrollment = self.server.enrollment
         if not enrollment or self.path not in {"/v1/enrollment/challenge", "/v1/enrollment/register"}:
             self.reply(404, {"error": "Not found"}); return
-        if not self.server.permitted("enrollment-global"):
+        peer = self.client_address[0] if self.client_address else "unknown"
+        if not self.server.enrollment_permitted(client_ip(self.headers.get("X-Forwarded-For"), peer)):
             self.reply(429, {"error": "Try later"}); return
         try:
             if self.headers.get("Transfer-Encoding"):
@@ -467,7 +511,8 @@ def main():
     stop = threading.Event()
     worker = threading.Thread(target=DeliveryWorker(intake, linear).run, args=(stop,), daemon=True)
     worker.start()
-    print("Feedback intake ready on loopback. Use a trusted HTTPS reverse proxy for devices.", flush=True)
+    host, port = server.server_address[:2]
+    print(f"Feedback intake ready on {host}:{port}. Use a trusted HTTPS reverse proxy for devices.", flush=True)
     try:
         server.serve_forever()
     finally:

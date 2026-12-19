@@ -143,6 +143,14 @@ class Enrollment:
         count = row[1] + 1 if row and row[0] == window else 1
         if count > maximum:
             raise OverflowError("Try later")
+        # Preserve distinct window units (hourly vs daily) without altering the 3-column schema.
+        hourly_cutoff = int((now - 86400) // 3600)
+        daily_cutoff = int((now - 86400) // 86400)
+        db.execute(
+            "DELETE FROM feedback_limits WHERE (bucket='challenges' AND window<?) "
+            "OR ((bucket IN ('enrollments','all-enrolled-reports') OR bucket LIKE 'reports:%') AND window<?)",
+            (hourly_cutoff, daily_cutoff),
+        )
         db.execute("INSERT OR REPLACE INTO feedback_limits VALUES(?,?,?)", (bucket, window, count))
 
     def challenge(self, now=None):
@@ -184,7 +192,7 @@ class Enrollment:
             # Recheck under the commit lock: concurrent retries must not consume twice.
             existing = db.execute("SELECT * FROM feedback_devices WHERE key_id=?", (value["keyID"],)).fetchone()
             if existing:
-                if existing["revoked"] or existing["request_hash"] != digest:
+                if existing["revoked"] or not hmac.compare_digest(existing["request_hash"], digest):
                     raise PermissionError("Enrollment denied")
                 return {"status": "enrolled"}
             row = db.execute("SELECT created FROM feedback_challenges WHERE id=?", (challenge_id,)).fetchone()
