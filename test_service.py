@@ -378,7 +378,7 @@ class FeedbackTests(unittest.TestCase):
         subprocess.run(["sh", "-n", str(entrypoint)], check=True)
         dockerfile = (root / "Dockerfile").read_text()
         self.assertIn("FROM python:3.12-slim@sha256:", dockerfile)
-        self.assertIn('VOLUME ["/data"]', dockerfile)
+        self.assertFalse(any(line.strip().startswith("VOLUME") for line in dockerfile.splitlines()))
         self.assertIn("USER feedback", dockerfile)
         self.assertIn("HEALTHCHECK", dockerfile)
         cmd_line = next(line.strip() for line in dockerfile.splitlines() if line.strip().startswith("CMD ["))

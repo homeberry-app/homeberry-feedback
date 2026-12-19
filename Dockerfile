@@ -12,7 +12,8 @@ RUN groupadd --system feedback \
     && chown feedback:feedback /data /run/feedback \
     && chmod 0700 /data /run/feedback
 
-VOLUME ["/data"]
+# Mount persistent storage at /data at runtime (Docker -v / Railway Volumes);
+# omit Dockerfile VOLUME because Railway rejects it during validation.
 USER feedback
 
 ENV PORT=8796
